@@ -166,7 +166,7 @@ def main():
 
     if args.daemon:
         with daemon.DaemonContext():
-            logging.basicConfig(filename='/tmp/fcpd.log', level=loglevel, datefmt='%Y-%m-%d %H:%M:%S', format=logformat)  # noqa: S108
+            logging.basicConfig(filename='/tmp/fcpd.log', level=loglevel, datefmt='%Y-%m-%d %H:%M:%S', format=logformat)  # ruff: ignore[hardcoded-temp-file]
             server = Server(args.concurrency)
             server.start()
             server.join()

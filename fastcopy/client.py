@@ -49,7 +49,7 @@ def retry(num, *, wait, exceptions=(Exception,)):
             for i in range(num):
                 try:
                     return func(*args, **kwargs)
-                except exceptions as err:  # noqa: PERF203
+                except exceptions as err:
                     if i + 1 == num:
                         raise RuntimeError from err
                     sleep(wait)
@@ -140,7 +140,7 @@ class Client:
     def set_log(self):
         """处理日志"""
         global print
-        print = partial(conn_progress.print, style='cyan')  # noqa: A001
+        print = partial(conn_progress.print, style='cyan')  # ruff: ignore[builtin-variable-shadowing]
 
         logging.root.setLevel(self.log_level)
         if self.log_level <= logging.ERROR:
@@ -181,8 +181,8 @@ class Client:
         types_to_try = [key_type] if key_type in key_types else key_types
         for _ in range(3):
             password = None
-            for _type in types_to_try:
-                key_cls = key_classes[_type]
+            for tp in types_to_try:
+                key_cls = key_classes[tp]
                 try:
                     return key_cls.from_private_key_file(key_path, password)
                 except PasswordRequiredException:
@@ -263,9 +263,9 @@ class Client:
         addr = (self.host, self.port)
 
         # try the pkeys one by one
-        for _path in pkey_paths:
-            logging.info(f'[b]test pkey[/b]: {_path}')
-            pkey = self.load_pkey(_path)
+        for pk_path in pkey_paths:
+            logging.info(f'[b]test pkey[/b]: {pk_path}')
+            pkey = self.load_pkey(pk_path)
             tp = self.create_transport(addr, self.username, pkey, None)
             if tp:
                 self.tunnels[tp] = []

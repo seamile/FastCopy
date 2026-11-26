@@ -56,7 +56,7 @@ class Packet(NamedTuple):
         return crc32(self.body)
 
     @staticmethod
-    def load(flag: Flag, *args) -> 'Packet':  # noqa: C901
+    def load(flag: Flag, *args) -> 'Packet':  # ruff: ignore[complex-structure]
         """将包体封包"""
         match flag:
             case Flag.PULL | Flag.PUSH:
@@ -137,7 +137,7 @@ class Packet(NamedTuple):
         else:
             return Flag(flag), chksum, length
 
-    def unpack_body(self) -> tuple[Any, ...]:  # noqa: C901
+    def unpack_body(self) -> tuple[Any, ...]:  # ruff: ignore[complex-structure]
         """将 body 解包"""
         match self.flag:
             case Flag.PULL | Flag.PUSH:
@@ -181,7 +181,7 @@ class Packet(NamedTuple):
                 sigs = []
                 offset = 12
                 for _ in range(nblocks):
-                    weak, strong = unpack('>I16s', self.body[offset:offset + 20])
+                    weak, strong = unpack('>I16s', self.body[offset : offset + 20])
                     sigs.append((weak, strong))
                     offset += 20
                 return (file_id, block_size, sigs)
@@ -278,6 +278,7 @@ class ConnectionPool:
     另有一个空闲看门狗线程：当一个连接在发送方向上停滞超过 idle_timeout 秒
     时强制关闭它；发送端随后会把该连接上未确认的数据交给其它连接重传。
     """
+
     _max_size = 128
 
     def __init__(self, size: int = 16, idle_timeout: float = IDLE_TIMEOUT):
@@ -343,7 +344,7 @@ class ConnectionPool:
             self._out_q[conn].put(packet)
         return True
 
-    def recv(self, timeout=TIMEOUT) -> Packet:
+    def recv(self, timeout: int | float = TIMEOUT) -> Packet:
         return self.recv_q.get(timeout=timeout)
 
     def drain(self, timeout: float = 3) -> bool:
@@ -401,7 +402,7 @@ class ConnectionPool:
                 self._ready.clear()
         try:
             conn.close()
-        except Exception:  # noqa: BLE001
+        except Exception:  # ruff: ignore[try-except-pass]
             pass
 
     def _requeue(self, packet: Packet):
@@ -430,7 +431,7 @@ class ConnectionPool:
                 sock = getattr(transport, 'sock', None)
                 if sock is not None:
                     sock.close()
-            except Exception:  # noqa: BLE001
+            except Exception:  # ruff: ignore[try-except-pass]
                 pass
         self.pop(conn)
 
@@ -451,7 +452,7 @@ class ConnectionPool:
                 self._pending_sends += 1
             try:
                 send_pkt(conn, packet)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 if not self.done.is_set():
                     logging.warning(f'[Send] Conn-{name} send failed: {e}')
                 self.pop(conn)
@@ -498,9 +499,7 @@ class ConnectionPool:
                     last_send = self._last_send.get(conn, now)
                 # 仅在“有数据待发送却迟迟发不出去”时判定为发送停滞
                 if n_queued > 0 and now - last_send > self.idle_timeout:
-                    logging.warning(
-                        f'[Watchdog] Conn-{id(conn):x} send stalled for {now - last_send:.0f}s, closing'
-                    )
+                    logging.warning(f'[Watchdog] Conn-{id(conn):x} send stalled for {now - last_send:.0f}s, closing')
                     self._kill(conn)
 
     def start(self):

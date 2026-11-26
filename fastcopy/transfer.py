@@ -53,7 +53,7 @@ class DirInfo:
 
     __slots__ = ('_values', 'abspath', 'id', 'perm', 'relpath')
 
-    def __init__(self, id: int, perm: int, relpath: bytes) -> None:  # noqa: A002
+    def __init__(self, id: int, perm: int, relpath: bytes) -> None:  # ruff: ignore[builtin-argument-shadowing]
         self.id = id
         self.perm = perm
         self.relpath = relpath
@@ -106,7 +106,7 @@ class FileInfo:
         'size',
     )
 
-    def __init__(self, id: int, perm: int, size: int, mtime: float, chksum: bytes, relpath: bytes):  # noqa: A002
+    def __init__(self, id: int, perm: int, size: int, mtime: float, chksum: bytes, relpath: bytes):  # ruff: ignore[builtin-argument-shadowing]
         self.id = id
         self.perm = perm
         self.size = size
@@ -182,7 +182,7 @@ class FileInfo:
 
     @staticmethod
     def hash(filepath: Path) -> bytes:
-        hasher = md5()  # noqa: S324
+        hasher = md5()  # ruff: ignore[hashlib-insecure-hash-function]
         with open(filepath, 'rb') as fp:
             while True:
                 chunk = fp.read(CHUNK_SIZE)
@@ -290,7 +290,7 @@ class Sender(Thread):
             try:
                 if path.match(pattern) or re.search(pattern, path.as_posix()):
                     return True
-            except re.error:  # noqa: PERF203
+            except re.error:
                 continue
         return False
 
@@ -389,14 +389,13 @@ class Sender(Thread):
             seq += 1
         yield (seq, Packet.load(Flag.DELTA_DONE, f_id, seq))
 
-    def _iter_delta_tokens(self, f_info: FileInfo, sigs, block_size):
+    def _iter_delta_tokens(self, f_info: FileInfo, sigs, block_size):  # ruff: ignore[complex-structure]
         """rsync 增量算法：滚动弱校验和 + 强校验和，产出 (lit|copy) 令牌流。"""
         lookup: dict[int, list] = {}
         for idx, (weak, strong) in enumerate(sigs):
             lookup.setdefault(weak, []).append((idx, strong))
 
-        with open(f_info.abspath, 'rb') as fp:
-            data = fp.read()
+        data = Path(f_info.abspath).read_bytes()
         n = len(data)
 
         literal = bytearray()
@@ -410,7 +409,7 @@ class Sender(Thread):
             buf = bytes(literal)
             pos = 0
             while pos < len(buf):
-                chunk = buf[pos:pos + MAX_LIT]
+                chunk = buf[pos : pos + MAX_LIT]
                 out.append(('lit', lit_start + pos, chunk))
                 pos += len(chunk)
             literal.clear()
@@ -421,8 +420,8 @@ class Sender(Thread):
         w = sum(data[:block_size]) & 0xFFFFFFFF if n >= block_size else 0
         while i + block_size <= n:
             matched = None
-            for (idx, strong) in lookup.get(w, []):
-                if md5(data[i:i + block_size]).digest() == strong:
+            for idx, strong in lookup.get(w, []):
+                if md5(data[i : i + block_size]).digest() == strong:
                     matched = idx
                     break
             if matched is not None:
@@ -431,7 +430,7 @@ class Sender(Thread):
                 yield ('copy', i, matched, block_size)
                 i += block_size
                 if i + block_size <= n:
-                    w = sum(data[i:i + block_size]) & 0xFFFFFFFF
+                    w = sum(data[i : i + block_size]) & 0xFFFFFFFF
                 continue
             # 无匹配：把当前字节作为字面量，窗口向前滚动一个字节
             if lit_start is None:
@@ -552,7 +551,7 @@ class Sender(Thread):
         self._pump()
 
     def _update_rtt(self, conn: Connection, sample: float):
-        """按 RFC 6298 的方式平滑 RTT，用于自适应 ACK 超时。"""
+        """平滑 ACK 往返时间，用于自适应 ACK 超时。"""
         prev = self.conn_rtt.get(conn)
         self.conn_rtt[conn] = sample if prev is None else prev * 0.875 + sample * 0.125
 
@@ -566,7 +565,7 @@ class Sender(Thread):
         self.done_files.add(f_id)
         self.active.pop(f_id, None)
         inflight = self.inflight.pop(f_id, {})
-        for (conn, _sent_at, _packet) in inflight.values():
+        for conn, _sent_at, _packet in inflight.values():
             self.conn_unacked[conn] = max(0, self.conn_unacked.get(conn, 0) - 1)
             self.conn_last_ack[conn] = time.time()
         self.unit_gen.pop(f_id, None)
@@ -575,9 +574,9 @@ class Sender(Thread):
         self.sig_block_size.pop(f_id, None)
         logging.debug(f'[Sender] File({f_id}) done')
 
-    def _retransmit_stale(self):
+    def _retransmit_stale(self):  # ruff: ignore[complex-structure]
         now = time.time()
-        for f_id, inflight in list(self.inflight.items()):
+        for _f_id, inflight in list(self.inflight.items()):
             for seq, (conn, sent_at, packet) in list(inflight.items()):
                 dead = conn not in self.conn_pool.connections
                 stale = now - sent_at > self._ack_timeout(conn)
@@ -622,7 +621,7 @@ class Sender(Thread):
     def _finished(self) -> bool:
         return self.n_files > 0 and len(self.done_files) >= self.n_files
 
-    def run(self):
+    def run(self):  # ruff: ignore[complex-structure]
         logging.debug(f'[Sender] Sender-{self.sid.hex()[:8]} is running')
         self.conn_pool.start()
 
@@ -681,7 +680,7 @@ class Sender(Thread):
 
                 else:
                     logging.error(f'[Sender] Unknown packet: {packet}')
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logging.error(f'[Sender] Error processing {packet.flag.name}: {e}')
 
             if self._abort or self._finished():
@@ -785,7 +784,7 @@ class Receiver(Thread):
                 if not block:
                     break
                 weak = sum(block) & 0xFFFFFFFF
-                strong = md5(block).digest()  # noqa: S324
+                strong = md5(block).digest()  # ruff: ignore[hashlib-insecure-hash-function]
                 sigs.append((weak, strong))
         return sigs, block_size
 
@@ -1014,7 +1013,7 @@ class Receiver(Thread):
                 else:
                     self._done_ack_extra[f_id] = extra
 
-    def run(self):
+    def run(self):  # ruff: ignore[complex-structure]
         logging.debug(f'Receiver-{self.sid.hex()[:8]} is running')
         self.conn_pool.start()
 
@@ -1073,7 +1072,7 @@ class Receiver(Thread):
 
                 else:
                     logging.error(f'[Receiver] Unknown packet flag: {packet.flag}')
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logging.error(f'[Receiver] Error processing {packet.flag.name}: {e}')
 
         self.conn_pool.send_or_drop(Packet.load(Flag.DONE))

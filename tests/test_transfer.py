@@ -8,7 +8,7 @@ from getpass import getuser
 from pathlib import Path
 from unittest.mock import Mock
 
-from fastcopy.config import CHUNK_SIZE, CONN_WINDOW, LEN_HEAD
+from fastcopy.config import ACK_RTO_FACTOR, ACK_STALL_TIMEOUT, ACK_TIMEOUT, CHUNK_SIZE, CONN_WINDOW, LEN_HEAD
 from fastcopy.network import ConnectionPool, Flag, Packet
 from fastcopy.transfer import FileInfo, Sender
 
@@ -61,6 +61,26 @@ class SenderWindowTests(unittest.TestCase):
         targets = self.sent_per_conn()
         self.assertEqual(sum(targets.values()), CONN_WINDOW)
         self.assertNotIn(stalled, targets)
+
+    def test_avoids_connection_without_recent_ack_progress(self):
+        stalled, active = self.conns[:2]
+        self.sender.conn_pool.connections = {stalled, active}
+        now = time.time()
+        self.sender.conn_unacked = {stalled: 1, active: 2}
+        self.sender.conn_last_ack = {
+            stalled: now - ACK_STALL_TIMEOUT - 1,
+            active: now,
+        }
+
+        self.assertIs(self.sender._pick_conn(), active)
+
+    def test_ack_timeout_scales_with_smoothed_connection_rtt(self):
+        conn = self.conns[0]
+        self.assertEqual(self.sender._ack_timeout(conn), ACK_TIMEOUT)
+
+        self.sender.conn_rtt[conn] = ACK_TIMEOUT
+
+        self.assertEqual(self.sender._ack_timeout(conn), ACK_RTO_FACTOR * ACK_TIMEOUT)
 
 
 class ConnectionPoolPickTests(unittest.TestCase):
