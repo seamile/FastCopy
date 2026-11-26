@@ -11,6 +11,7 @@ from pathlib import Path
 from pwd import getpwnam
 from queue import Empty
 from threading import Semaphore, Thread
+from typing import Literal
 
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskID, TextColumn, TransferSpeedColumn
 
@@ -34,6 +35,9 @@ trans_progress = Progress(
     '•',
     '[progress.percentage]{task.percentage:>3.1f}%',
 )
+
+# 增量令牌：('lit', offset, data) 或 ('copy', offset, block_index, length)
+DeltaToken = tuple[Literal['lit'], int, bytes] | tuple[Literal['copy'], int, int, int]
 
 
 def handle_finished_task(progress: Progress):
@@ -375,21 +379,24 @@ class Sender(Thread):
 
     def _delta_units(self, f_id: int) -> Generator[tuple[int, Packet], None, None]:
         """增量传输：生成 DELTA_* 报文，最后以 DELTA_DONE 结束。"""
-        f_info = self.tree[f_id]
+        f_info = self._file_info(f_id)
         sigs = self.sigs[f_id]
         block_size = self.sig_block_size[f_id]
         seq = 0
         for tok in self._iter_delta_tokens(f_info, sigs, block_size):
-            if tok[0] == 'lit':
-                _, offset, data = tok
-                yield (seq, Packet.load(Flag.DELTA_LITERAL, f_id, seq, offset, data))
-            else:
-                _, offset, block_index, length = tok
-                yield (seq, Packet.load(Flag.DELTA_COPY, f_id, seq, offset, block_index, length))
+            match tok:
+                case ('lit', offset, data):
+                    yield (seq, Packet.load(Flag.DELTA_LITERAL, f_id, seq, offset, data))
+                case ('copy', offset, block_index, length):
+                    yield (seq, Packet.load(Flag.DELTA_COPY, f_id, seq, offset, block_index, length))
+                case _:
+                    raise ValueError(f'Unknown delta token: {tok!r}')
             seq += 1
         yield (seq, Packet.load(Flag.DELTA_DONE, f_id, seq))
 
-    def _iter_delta_tokens(self, f_info: FileInfo, sigs, block_size):  # ruff: ignore[complex-structure]
+    def _iter_delta_tokens(  # ruff: ignore[complex-structure]
+        self, f_info: FileInfo, sigs, block_size
+    ) -> Generator[DeltaToken, None, None]:
         """rsync 增量算法：滚动弱校验和 + 强校验和，产出 (lit|copy) 令牌流。"""
         lookup: dict[int, list] = {}
         for idx, (weak, strong) in enumerate(sigs):
@@ -401,9 +408,9 @@ class Sender(Thread):
         literal = bytearray()
         lit_start = None
 
-        def flush_literal():
+        def flush_literal() -> list[DeltaToken]:
             nonlocal literal, lit_start
-            out = []
+            out: list[DeltaToken] = []
             if lit_start is None:
                 return out
             buf = bytes(literal)
@@ -421,7 +428,7 @@ class Sender(Thread):
         while i + block_size <= n:
             matched = None
             for idx, strong in lookup.get(w, []):
-                if md5(data[i : i + block_size]).digest() == strong:
+                if md5(data[i : i + block_size]).digest() == strong:  # ruff: ignore[hashlib-insecure-hash-function]
                     matched = idx
                     break
             if matched is not None:
@@ -451,13 +458,20 @@ class Sender(Thread):
             yield t
 
     def _activate(self, f_id: int, delta: bool):
-        f_info = self.tree[f_id]
+        f_info = self._file_info(f_id)
         self.active[f_id] = f_info
         self.inflight[f_id] = {}
         self.gen_done[f_id] = False
         self.unit_gen[f_id] = self._delta_units(f_id) if delta else self._chunk_units(f_id)
         logging.debug(f'[Sender] Activate file({f_id}) {"delta" if delta else "full"} {f_info.s_relpath}')
         self._pump()
+
+    def _file_info(self, f_id: int) -> FileInfo:
+        """取文件信息，非文件条目视为异常。"""
+        f_info = self.tree[f_id]
+        if not isinstance(f_info, FileInfo):
+            raise TypeError(f'File id {f_id} is not a regular file')
+        return f_info
 
     def _activate_file(self, f_id: int):
         if f_id in self.done_files or f_id in self.active:
@@ -602,13 +616,13 @@ class Sender(Thread):
 
     def _pick_retransmit_conn(self, exclude: Connection | None = None) -> Connection | None:
         """选择在途分块最少的存活连接用于重发，避开疑似损坏（发送成功但无法送达）的原连接。"""
-        best = None
-        best_count = None
+        best: Connection | None = None
+        best_count: int | None = None
         for c in list(self.conn_pool.connections):
             if c is exclude:
                 continue
             count = self.conn_unacked.get(c, 0)
-            if best is None or count < best_count:
+            if best_count is None or count < best_count:
                 best = c
                 best_count = count
         return best
