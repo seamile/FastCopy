@@ -22,6 +22,10 @@ __pypackages__/
 # uv
 uv.lock
 
+# AI
+.codegraph/
+.serena/
+
 # VSCode
 .vscode/
 *.code-workspace
