@@ -251,11 +251,16 @@ def recv_all(conn: Connection, length: int) -> bytes:
     return bytes(datagram)
 
 
-def recv_pkt(conn: Connection) -> Packet:
+def recv_pkt(conn: Connection, *, max_length: int | None = None) -> Packet:
     """接收数据报文"""
     # 接收并解析 head 部分
     head = recv_all(conn, LEN_HEAD)
     flag, chksum, len_body = Packet.unpack_head(head)
+    if max_length is not None and len_body > max_length:
+        raise PacketError(
+            f'packet body length {len_body} exceeds {max_length}; '
+            'incompatible fastcopy protocol: update both ends and restart fcpd'
+        )
 
     # 接收 body 部分
     body = recv_all(conn, len_body)

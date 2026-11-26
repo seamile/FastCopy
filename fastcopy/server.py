@@ -12,7 +12,7 @@ from uuid import uuid4
 import daemon
 
 from fastcopy.config import SERVER_ADDR, TIMEOUT
-from fastcopy.network import Flag, Packet, recv_pkt, send_pkt
+from fastcopy.network import Flag, Packet, PacketError, recv_pkt, send_pkt
 from fastcopy.transfer import Porter, Receiver, Sender
 
 
@@ -28,14 +28,19 @@ class WatchDog(Thread):
             host, port = self.sock.getpeername()
             logging.debug(f'[WatchDog] waiting for handshake from {host}:{port:d}')
             self.sock.settimeout(60)
-            packet = recv_pkt(self.sock)
+            packet = recv_pkt(self.sock, max_length=64 * 1024)
             self.sock.settimeout(TIMEOUT)
         except ConnectionResetError:
             logging.error('[WatchDog] connection reset by peer.')
+            self.sock.close()
             return
         except builtins.TimeoutError:
             # 超时退出
             logging.error('[WatchDog] handshake timeout.')
+            self.sock.close()
+            return
+        except (OSError, PacketError) as error:
+            logging.error(f'[WatchDog] invalid handshake: {error}')
             self.sock.close()
             return
 
@@ -43,12 +48,11 @@ class WatchDog(Thread):
             # 创建 Porter
             (conn_info,) = packet.unpack_body()
             porter = self.server.create_porter(packet.flag, conn_info)
-            porter.conn_pool.add(self.sock)
-            porter.start()
-
             # 将 SID 发送给客户端
             packet = Packet.load(Flag.SID, porter.sid)
             send_pkt(self.sock, packet)
+            porter.conn_pool.add(self.sock)
+            porter.start()
 
         elif packet.flag == Flag.ATTACH:
             (sid,) = packet.unpack_body()

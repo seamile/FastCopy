@@ -32,7 +32,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
 from fastcopy.config import SERVER_ADDR, SSH_MUX, TIMEOUT
-from fastcopy.network import Flag, Packet, recv_pkt, send_pkt
+from fastcopy.network import Flag, Packet, PacketError, recv_pkt, send_pkt
 from fastcopy.transfer import Receiver, Sender, trans_progress
 
 conn_progress = Progress(
@@ -289,7 +289,9 @@ class Client:
         """握手"""
         conn_pkt = Packet.load(self.action, conn_info)
         send_pkt(channel, conn_pkt)
-        session_pkt = recv_pkt(channel)
+        session_pkt = recv_pkt(channel, max_length=16)
+        if session_pkt.flag != Flag.SID or session_pkt.length != 16:
+            raise PacketError(f'expected a 16-byte SID handshake response, got {session_pkt.flag.name}')
         (session_id,) = session_pkt.unpack_body()
         logging.info(f'[b]fcp[/b]: Channel-{id(channel):x} connected')
 
