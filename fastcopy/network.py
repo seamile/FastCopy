@@ -297,6 +297,8 @@ class ConnectionPool:
         self._watchdog: Thread | None = None
         self._ready = Event()
         self._pending_sends = 0  # 正在发送中的报文数 (由 _lock 保护)
+        self._n_picks = 0
+        self._last_pick: dict[Connection, int] = {}
 
     def send(self, packet: Packet) -> Connection:
         """把报文投递给负载最轻的连接，并返回被选中的连接。"""
@@ -316,12 +318,15 @@ class ConnectionPool:
 
         用于接收端发送的控制报文（FILE_READY / ACK / DONE 等），它们都是幂等或可
         周期性重发的，因此丢弃是安全的，避免在连接全部断开时阻塞接收线程。
+        队列同样短时选最久未用的连接，使 ACK 轮流分散到各连接，而不是全部挤在一条上。
         """
         with self._lock:
             alive = [c for c in self.connections if c in self._out_q]
             if not alive:
                 return False
-            conn = min(alive, key=lambda c: self._n_queued.get(c, 0))
+            conn = min(alive, key=lambda c: (self._n_queued.get(c, 0), self._last_pick.get(c, 0)))
+            self._n_picks += 1
+            self._last_pick[conn] = self._n_picks
             self._n_queued[conn] = self._n_queued.get(conn, 0) + packet.length + LEN_HEAD
             self._out_q[conn].put(packet)
         return True
@@ -386,6 +391,7 @@ class ConnectionPool:
         with self._lock:
             self._out_q.pop(conn, None)
             self._n_queued.pop(conn, None)
+            self._last_pick.pop(conn, None)
             self._last_send.pop(conn, None)
             self._last_recv.pop(conn, None)
             self._send_threads.pop(conn, None)

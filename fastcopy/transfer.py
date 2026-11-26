@@ -14,7 +14,16 @@ from threading import Semaphore, Thread
 
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskID, TextColumn, TransferSpeedColumn
 
-from fastcopy.config import ACK_TIMEOUT, CHUNK_SIZE, DELTA_MAX_SIZE, MAX_LIT, SIG_BLOCK_SIZE
+from fastcopy.config import (
+    ACK_RTO_FACTOR,
+    ACK_STALL_TIMEOUT,
+    ACK_TIMEOUT,
+    CHUNK_SIZE,
+    CONN_WINDOW,
+    DELTA_MAX_SIZE,
+    MAX_LIT,
+    SIG_BLOCK_SIZE,
+)
 from fastcopy.network import Connection, ConnectionPool, Flag, Packet
 
 trans_progress = Progress(
@@ -241,9 +250,6 @@ class Sender(Thread):
         self.n_files = 0
         self._abort = False
         self._last_count_send = 0.0
-        # 每文件在途分块上限。不能太大，否则会同时向所有连接灌入海量分块，
-        # 导致 TCP 缓冲被塞满、看门狗误杀连接、整体吞吐暴跌。
-        self.window = max(4, min(pool_size // 8, 16))
         self.active: dict[int, FileInfo] = {}
         self.unit_gen: dict[int, Generator[tuple[int, Packet], None, None]] = {}
         self.gen_done: dict[int, bool] = {}
@@ -252,6 +258,8 @@ class Sender(Thread):
         self.sigs: dict[int, list] = {}
         self.sig_block_size: dict[int, int] = {}
         self.conn_unacked: dict[Connection, int] = {}  # 每条连接上未确认的分块数
+        self.conn_last_ack: dict[Connection, float] = {}  # 每条连接最近一次 ACK 进展的时间
+        self.conn_rtt: dict[Connection, float] = {}  # 每条连接的平滑 ACK 往返时间 (秒)
 
     @staticmethod
     def abspath(username: str, path: str):
@@ -450,7 +458,7 @@ class Sender(Thread):
         self.gen_done[f_id] = False
         self.unit_gen[f_id] = self._delta_units(f_id) if delta else self._chunk_units(f_id)
         logging.debug(f'[Sender] Activate file({f_id}) {"delta" if delta else "full"} {f_info.s_relpath}')
-        self._pump(f_id)
+        self._pump()
 
     def _activate_file(self, f_id: int):
         if f_id in self.done_files or f_id in self.active:
@@ -475,28 +483,61 @@ class Sender(Thread):
         self.sig_block_size[f_id] = block_size
         self._activate(f_id, delta=True)
 
-    def _pump(self, f_id: int):
-        inflight = self.inflight.get(f_id)
-        if inflight is None:
-            return
-        gen = self.unit_gen.get(f_id)
-        while len(inflight) < self.window:
-            if not self.gen_done.get(f_id, False):
+    def _pick_conn(self) -> Connection | None:
+        """选择未确认分块最少、且未达到 CONN_WINDOW 的存活连接。
+
+        不能按本地发送队列长度选择：写入内核 / sshd 缓冲后队列立即清空，分块会集中到
+        同一条连接上；该连接一旦变慢，就会占满窗口，其它连接全部闲置。
+
+        长时间没有任何 ACK 进展的连接（数据进了缓冲但永远到不了对端）会被跳过，
+        否则窗口会被反复喂给这条黑洞连接。
+        """
+        now = time.time()
+        best = None
+        best_count = CONN_WINDOW
+        fallback = None
+        fallback_count = CONN_WINDOW
+        for conn in list(self.conn_pool.connections):
+            count = self.conn_unacked.get(conn, 0)
+            if count >= CONN_WINDOW:
+                continue
+            if now - self.conn_last_ack.get(conn, now) > ACK_STALL_TIMEOUT:
+                if count < fallback_count:
+                    fallback, fallback_count = conn, count
+                continue
+            if count < best_count:
+                best, best_count = conn, count
+        return best if best is not None else fallback
+
+    def _pump(self):
+        """轮流从各激活文件取一个分块发送，直到所有连接的在途窗口都已占满。"""
+        sent = True
+        while sent:
+            sent = False
+            for f_id in list(self.active):
+                inflight = self.inflight.get(f_id)
+                if inflight is None:
+                    continue
+                if self.gen_done[f_id]:
+                    if not inflight:
+                        self._on_done_ack(f_id)
+                    continue
+                conn = self._pick_conn()
+                if conn is None:
+                    return
                 try:
-                    seq, packet = next(gen)
+                    seq, packet = next(self.unit_gen[f_id])
                 except StopIteration:
                     self.gen_done[f_id] = True
-                else:
-                    try:
-                        conn = self.conn_pool.send(packet)
-                    except ConnectionError:
-                        return
-                    inflight[seq] = (conn, time.time(), packet)
-                    self.conn_unacked[conn] = self.conn_unacked.get(conn, 0) + 1
+                    if not inflight:
+                        self._on_done_ack(f_id)
                     continue
-            if not inflight and self.gen_done.get(f_id, False):
-                self._on_done_ack(f_id)
-            return
+                inflight[seq] = (conn, time.time(), packet)
+                if self.conn_pool.send_on(conn, packet):
+                    self.conn_unacked[conn] = self.conn_unacked.get(conn, 0) + 1
+                    self.conn_last_ack.setdefault(conn, time.time())
+                self.active[f_id] = self.active.pop(f_id)
+                sent = True
 
     def _on_chunk_ack(self, f_id: int, seq: int):
         inflight = self.inflight.get(f_id)
@@ -505,8 +546,19 @@ class Sender(Thread):
         entry = inflight.pop(seq, None)
         if entry is not None:
             conn = entry[0]
+            self._update_rtt(conn, time.time() - entry[1])
             self.conn_unacked[conn] = max(0, self.conn_unacked.get(conn, 0) - 1)
-        self._pump(f_id)
+            self.conn_last_ack[conn] = time.time()
+        self._pump()
+
+    def _update_rtt(self, conn: Connection, sample: float):
+        """按 RFC 6298 的方式平滑 RTT，用于自适应 ACK 超时。"""
+        prev = self.conn_rtt.get(conn)
+        self.conn_rtt[conn] = sample if prev is None else prev * 0.875 + sample * 0.125
+
+    def _ack_timeout(self, conn: Connection) -> float:
+        """该连接的重传超时。窗口灌满后排队延迟远大于 ACK_TIMEOUT，需按实测 RTT 放大。"""
+        return max(ACK_TIMEOUT, ACK_RTO_FACTOR * self.conn_rtt.get(conn, 0.0))
 
     def _on_done_ack(self, f_id: int):
         if f_id in self.done_files:
@@ -516,6 +568,7 @@ class Sender(Thread):
         inflight = self.inflight.pop(f_id, {})
         for (conn, _sent_at, _packet) in inflight.values():
             self.conn_unacked[conn] = max(0, self.conn_unacked.get(conn, 0) - 1)
+            self.conn_last_ack[conn] = time.time()
         self.unit_gen.pop(f_id, None)
         self.gen_done.pop(f_id, None)
         self.sigs.pop(f_id, None)
@@ -527,10 +580,10 @@ class Sender(Thread):
         for f_id, inflight in list(self.inflight.items()):
             for seq, (conn, sent_at, packet) in list(inflight.items()):
                 dead = conn not in self.conn_pool.connections
-                stale = now - sent_at > ACK_TIMEOUT
+                stale = now - sent_at > self._ack_timeout(conn)
                 if not (dead or stale):
                     continue
-                target = self._pick_retransmit_conn()
+                target = self._pick_retransmit_conn(exclude=conn)
                 if target is None:
                     continue
                 if target is not conn:
@@ -543,12 +596,18 @@ class Sender(Thread):
         # 清理已失效连接的计数
         for c in [c for c in list(self.conn_unacked) if c not in self.conn_pool.connections]:
             del self.conn_unacked[c]
+        for c in [c for c in list(self.conn_last_ack) if c not in self.conn_pool.connections]:
+            del self.conn_last_ack[c]
+        for c in [c for c in list(self.conn_rtt) if c not in self.conn_pool.connections]:
+            del self.conn_rtt[c]
 
-    def _pick_retransmit_conn(self) -> Connection | None:
-        """选择在途分块最少的存活连接用于重发，避开疑似损坏（发送成功但无法送达）的连接。"""
+    def _pick_retransmit_conn(self, exclude: Connection | None = None) -> Connection | None:
+        """选择在途分块最少的存活连接用于重发，避开疑似损坏（发送成功但无法送达）的原连接。"""
         best = None
         best_count = None
-        for c in self.conn_pool.connections:
+        for c in list(self.conn_pool.connections):
+            if c is exclude:
+                continue
             count = self.conn_unacked.get(c, 0)
             if best is None or count < best_count:
                 best = c
@@ -586,6 +645,7 @@ class Sender(Thread):
                 # 周期性重传，不能只在 recv 超时时执行，否则繁忙时会被饿死
                 self._retransmit_stale()
                 self._maybe_resend_count()
+                self._pump()
                 last_scan = now
 
             if packet is None:
@@ -786,6 +846,12 @@ class Receiver(Thread):
                 self.conn_pool.send_or_drop(Packet.load(Flag.FILE_DONE_ACK, f_info.id))
                 logging.info(f'[Receiver] File finished: {f_info.s_relpath}')
 
+    def _ack(self, f_id: int, seq: int):
+        """确认一个分块。同一 ACK 经两条不同连接发出，单条连接停滞时发送端也能及时收到。"""
+        packet = Packet.load(Flag.FILE_CHUNK_ACK, f_id, seq)
+        self.conn_pool.send_or_drop(packet)
+        self.conn_pool.send_or_drop(packet)
+
     def get_iwriter(self, f_id):
         if f_id not in self.iwriters:
             f_info = self.files[f_id]
@@ -796,7 +862,7 @@ class Receiver(Thread):
     def process_file_chunk(self, packet: Packet):
         f_id, seq, chunk = packet.unpack_body()
         if f_id in self.done_files:
-            self.conn_pool.send_or_drop(Packet.load(Flag.FILE_CHUNK_ACK, f_id, seq))
+            self._ack(f_id, seq)
             self.conn_pool.send_or_drop(Packet.load(Flag.FILE_DONE_ACK, f_id))
             return len(chunk)
 
@@ -808,10 +874,10 @@ class Receiver(Thread):
                 pass  # 进度任务已被 handle_finished_task 移除
             handle_finished_task(trans_progress)
             iwriter.send((seq, chunk))  # type: ignore
-            self.conn_pool.send_or_drop(Packet.load(Flag.FILE_CHUNK_ACK, f_id, seq))
+            self._ack(f_id, seq)
         except StopIteration:
             # 补发触发完成的分块 ACK，避免发送端永远等待该分块的确认
-            self.conn_pool.send_or_drop(Packet.load(Flag.FILE_CHUNK_ACK, f_id, seq))
+            self._ack(f_id, seq)
             self.concurrency.release()
             if self.files[f_id].is_vaild():
                 self.files[f_id].set_stat()
@@ -831,14 +897,14 @@ class Receiver(Thread):
     def process_delta_literal(self, packet: Packet):
         f_id, seq, offset, data = packet.unpack_body()
         if f_id in self.done_files:
-            self.conn_pool.send_or_drop(Packet.load(Flag.FILE_CHUNK_ACK, f_id, seq))
+            self._ack(f_id, seq)
             return len(data)
         d = self.delta.get(f_id)
         if d is None:
             return len(data)
         self.delta_requested.pop(f_id, None)
         d.write_literal(offset, data)
-        self.conn_pool.send_or_drop(Packet.load(Flag.FILE_CHUNK_ACK, f_id, seq))
+        self._ack(f_id, seq)
         self.delta_received.setdefault(f_id, set()).add(seq)
         if f_id in self.trans_progress_tasks:
             try:
@@ -852,14 +918,14 @@ class Receiver(Thread):
     def process_delta_copy(self, packet: Packet):
         f_id, seq, offset, block_index, length = packet.unpack_body()
         if f_id in self.done_files:
-            self.conn_pool.send_or_drop(Packet.load(Flag.FILE_CHUNK_ACK, f_id, seq))
+            self._ack(f_id, seq)
             return length
         d = self.delta.get(f_id)
         if d is None:
             return length
         self.delta_requested.pop(f_id, None)
         d.copy_block(offset, block_index, length)
-        self.conn_pool.send_or_drop(Packet.load(Flag.FILE_CHUNK_ACK, f_id, seq))
+        self._ack(f_id, seq)
         self.delta_received.setdefault(f_id, set()).add(seq)
         if f_id in self.trans_progress_tasks:
             try:
@@ -873,13 +939,13 @@ class Receiver(Thread):
     def process_delta_done(self, packet: Packet):
         f_id, seq = packet.unpack_body()
         if f_id in self.done_files:
-            self.conn_pool.send_or_drop(Packet.load(Flag.FILE_CHUNK_ACK, f_id, seq))
+            self._ack(f_id, seq)
             return
         d = self.delta.get(f_id)
         if d is None:
             return
         self.delta_requested.pop(f_id, None)
-        self.conn_pool.send_or_drop(Packet.load(Flag.FILE_CHUNK_ACK, f_id, seq))
+        self._ack(f_id, seq)
         # seq 即数据令牌数量 n_data；待所有数据令牌都到达后再完成重建
         self.delta_n[f_id] = seq
         self._maybe_finish_delta(f_id)
