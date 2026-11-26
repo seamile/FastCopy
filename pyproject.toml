@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fastcopy"
-version = "0.1.9"
+version = "0.1.10"
 requires-python = ">=3.12"
 authors = [{ name = "Seamile", email = "lanhuermao@gmail.com" }]
 description="A multi-threaded file transfer tool over SSH. The goal is to replace SCP."

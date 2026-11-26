@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import daemon
 
+from fastcopy import __version__
 from fastcopy.config import SERVER_ADDR, TIMEOUT
 from fastcopy.network import Flag, Packet, PacketError, recv_pkt, send_pkt
 from fastcopy.transfer import Porter, Receiver, Sender
@@ -144,7 +145,9 @@ class Server(Thread):
 
 
 def main():
-    parser = ArgumentParser()
+    parser = ArgumentParser(prog='fcpd')
+    parser.add_argument('-V', '--version', action='version', version=f'%(prog)s {__version__}')
+
     parser.add_argument('-d', dest='daemon', action='store_true', help='daemonize the fcp process.')
 
     parser.add_argument(

@@ -31,6 +31,7 @@ from rich.live import Live
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
+from fastcopy import __version__
 from fastcopy.config import SERVER_ADDR, SSH_MUX, TIMEOUT
 from fastcopy.network import Flag, Packet, PacketError, recv_pkt, send_pkt
 from fastcopy.transfer import Receiver, Sender, trans_progress
@@ -390,6 +391,8 @@ def main():
             PUSH : fcp [OPTIONS...] SRC... [USER@]HOST:DST
         """),
     )
+
+    parser.add_argument('-V', '--version', action='version', version=f'%(prog)s {__version__}')
 
     parser.add_argument('-p', dest='port', type=int, default=None, help='The port of SSH server (default: 22)')
 
